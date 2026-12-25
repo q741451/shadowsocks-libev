@@ -186,8 +186,12 @@ typedef struct {
     char                   *buf;
 } udp_send_batch_t;
 
+#if defined(__linux__)
+static udp_send_batch_t *active_sb = NULL;
+#endif
+
 static void
-udp_send_batch_init(udp_send_batch_t *sb, char *buf)
+udp_send_batch_begin(udp_send_batch_t *sb, char *buf)
 {
     sb->fd      = -1;
     sb->dst_len = 0;
@@ -195,6 +199,9 @@ udp_send_batch_init(udp_send_batch_t *sb, char *buf)
     sb->bytes   = 0;
     sb->nseg    = 0;
     sb->buf     = buf;
+#if defined(__linux__)
+    active_sb   = sb;
+#endif
 }
 
 #if defined(__linux__)
@@ -291,6 +298,38 @@ udp_send_batch_flush(udp_send_batch_t *sb)
     (void)sb;
 #endif
 }
+
+static void
+udp_send_batch_end(udp_send_batch_t *sb)
+{
+    udp_send_batch_flush(sb);
+#if defined(__linux__)
+    if (active_sb == sb)
+        active_sb = NULL;
+#endif
+}
+
+static void
+udp_send_batch_flush_fd(int fd)
+{
+#if defined(__linux__)
+    if (active_sb != NULL && fd >= 0 && active_sb->fd == fd)
+        udp_send_batch_flush(active_sb);
+#else
+    (void)fd;
+#endif
+}
+
+#ifdef MODULE_REMOTE
+static void
+udp_send_batch_flush_active(void)
+{
+#if defined(__linux__)
+    if (active_sb != NULL)
+        udp_send_batch_flush(active_sb);
+#endif
+}
+#endif
 
 static ssize_t
 udp_send_batch_add(udp_send_batch_t *sb, int fd,
@@ -1219,12 +1258,14 @@ close_and_free_remote(EV_P_ remote_ctx_t *ctx)
     if (ctx != NULL) {
         ev_timer_stop(EV_A_ & ctx->watcher);
         ev_io_stop(EV_A_ & ctx->io);
+        udp_send_batch_flush_fd(ctx->fd);
         close(ctx->fd);
 #ifdef MODULE_REDIR
         /* Every way a session ends - timeout, cache eviction, shutdown -
          * reaches this function, so the cached socket is closed here too.
          */
         if (ctx->tp_fd >= 0) {
+            udp_send_batch_flush_fd(ctx->tp_fd);
             close(ctx->tp_fd);
             ctx->tp_fd = -1;
         }
@@ -1310,6 +1351,8 @@ resolv_cb(struct sockaddr *addr, void *data)
                 memcpy(&remote_ctx->dst_addr, addr, sizeof(struct sockaddr_in6));
 
             size_t addr_len = get_sockaddr_len(addr);
+            /* c-ares may invoke resolv_cb synchronously for /etc/hosts hits */
+            udp_send_batch_flush_active();
             int s           = sendto(remote_ctx->fd, query_ctx->buf->data, query_ctx->buf->len,
                                      0, addr, addr_len);
 
@@ -1349,7 +1392,6 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb)
     // server has been closed
     if (server_ctx == NULL) {
         LOGE("[udp] invalid server");
-        udp_send_batch_flush(sb);
         close_and_free_remote(EV_A_ remote_ctx);
         return -1;      /* w has been freed, must stop */
     }
@@ -1480,8 +1522,7 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb)
          * address and has to go.
          */
         if (remote_ctx->tp_fd >= 0) {
-            if (sb->fd == remote_ctx->tp_fd)
-                udp_send_batch_flush(sb);
+            udp_send_batch_flush_fd(remote_ctx->tp_fd);
             close(remote_ctx->tp_fd);
             remote_ctx->tp_fd = -1;
         }
@@ -1520,8 +1561,7 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb)
     if (s == -1 && !(errno == EAGAIN || errno == EWOULDBLOCK)) {
         ERROR("[udp] remote_recv_sendto");
         if (keep) {
-            if (sb->fd == src_fd)
-                udp_send_batch_flush(sb);
+            udp_send_batch_flush_fd(src_fd);
             remote_ctx->tp_fd = -1;
         }
         close(src_fd);
@@ -1574,7 +1614,7 @@ remote_recv_cb(EV_P_ ev_io *w, int revents)
     udp_send_batch_t sb;
     int n, i, handled = 0;
 
-    udp_send_batch_init(&sb, remote_send_buf);
+    udp_send_batch_begin(&sb, remote_send_buf);
     do {
         n = udp_batch_recv(remote_ctx->fd, &remote_batch);
         if (n <= 0) {
@@ -1583,14 +1623,13 @@ remote_recv_cb(EV_P_ ev_io *w, int revents)
             break;
         }
         for (i = 0; i < n; i++) {
-            if (remote_recv_one(EV_A_ w, &remote_batch, i, &sb) != 0) {
-                udp_send_batch_flush(&sb);
-                return;
-            }
+            if (remote_recv_one(EV_A_ w, &remote_batch, i, &sb) != 0)
+                goto out;
             handled++;
         }
     } while (udp_gso_enabled && handled < MAX_UDP_BATCH);
-    udp_send_batch_flush(&sb);
+out:
+    udp_send_batch_end(&sb);
 }
 
 /*
@@ -1862,9 +1901,6 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb)
     const int remote_addr_len          = server_ctx->remote_addr_len;
 
     if (remote_ctx == NULL) {
-        /* Flush before cache_insert() may evict and close the fd queued in sb */
-        udp_send_batch_flush(sb);
-
         // Bind to any port
         int remotefd = create_remote_socket(remote_addr->sa_family == AF_INET6);
         if (remotefd < 0) {
@@ -2041,7 +2077,7 @@ server_recv_cb(EV_P_ ev_io *w, int revents)
     udp_send_batch_t sb;
     int n, i, handled = 0;
 
-    udp_send_batch_init(&sb, server_send_buf);
+    udp_send_batch_begin(&sb, server_send_buf);
     do {
         n = udp_batch_recv(server_ctx->fd, &server_batch);
         if (n <= 0) {
@@ -2050,14 +2086,13 @@ server_recv_cb(EV_P_ ev_io *w, int revents)
             break;
         }
         for (i = 0; i < n; i++) {
-            if (server_recv_one(EV_A_ w, &server_batch, i, &sb) != 0) {
-                udp_send_batch_flush(&sb);
-                return;
-            }
+            if (server_recv_one(EV_A_ w, &server_batch, i, &sb) != 0)
+                goto out;
             handled++;
         }
     } while (udp_gso_enabled && handled < MAX_UDP_BATCH);
-    udp_send_batch_flush(&sb);
+out:
+    udp_send_batch_end(&sb);
 }
 
 void
