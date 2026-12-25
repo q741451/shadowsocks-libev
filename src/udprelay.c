@@ -147,6 +147,8 @@ typedef struct {
 
 static udp_batch_t server_batch;
 static udp_batch_t remote_batch;
+static buffer_t server_pkt_buf = { 0, 0, 0, NULL };
+static buffer_t remote_pkt_buf = { 0, 0, 0, NULL };
 
 static void server_recv_cb(EV_P_ ev_io *w, int revents);
 static void remote_recv_cb(EV_P_ ev_io *w, int revents);
@@ -1038,8 +1040,9 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
     socklen_t src_addr_len = sizeof(struct sockaddr_storage);
     memset(&src_addr, 0, src_addr_len);
 
-    buffer_t *buf = ss_malloc(sizeof(buffer_t));
-    balloc(buf, buf_size);
+    buffer_t *buf = &remote_pkt_buf;
+    brealloc(buf, b->msgs[idx].msg_len, buf_size);
+    buf->idx = 0;
 
     /* Already received by udp_batch_recv(), just take it out of the slot */
     buf->len = b->msgs[idx].msg_len;
@@ -1205,8 +1208,6 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
 
 CLEAN_UP:
 
-    bfree(buf);
-    ss_free(buf);
     return 0;
 }
 
@@ -1240,8 +1241,9 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
     struct sockaddr_storage src_addr;
     memset(&src_addr, 0, sizeof(struct sockaddr_storage));
 
-    buffer_t *buf = ss_malloc(sizeof(buffer_t));
-    balloc(buf, buf_size);
+    buffer_t *buf = &server_pkt_buf;
+    brealloc(buf, b->msgs[idx].msg_len, buf_size);
+    buf->idx = 0;
 
     unsigned int offset = 0;
 
@@ -1641,8 +1643,6 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
 #endif
 
 CLEAN_UP:
-    bfree(buf);
-    ss_free(buf);
     return 0;
 }
 
@@ -1804,4 +1804,6 @@ free_udprelay()
         ss_free(server_ctx);
         server_ctx_list[server_num] = NULL;
     }
+    bfree(&server_pkt_buf);
+    bfree(&remote_pkt_buf);
 }
