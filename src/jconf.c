@@ -345,6 +345,11 @@ read_jconf(const char *file)
                     value, json_boolean,
                     "invalid config file: option 'tcp_tproxy' must be a boolean");
                 conf.tcp_tproxy = value->u.boolean;
+            } else if (strcmp(name, "udp_gso") == 0) {
+                check_json_value_type(
+                    value, json_boolean,
+                    "invalid config file: option 'udp_gso' must be a boolean");
+                conf.udp_gso = value->u.boolean;
             } else if (strcmp(name, "workdir") == 0) {
                 conf.workdir = to_string(value);
             } else if (strcmp(name, "acl") == 0) {

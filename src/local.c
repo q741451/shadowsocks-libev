@@ -1431,6 +1431,7 @@ main(int argc, char **argv)
     char *plugin_port = NULL;
     char tmp_port[8];
 
+    int udp_gso    = 0;
     int remote_num = 0;
     ss_addr_t remote_addr[MAX_REMOTE_NUM];
     char *remote_port = NULL;
@@ -1442,6 +1443,7 @@ main(int argc, char **argv)
         { "reuse-port",  no_argument,       NULL, GETOPT_VAL_REUSE_PORT  },
         { "fast-open",   no_argument,       NULL, GETOPT_VAL_FAST_OPEN   },
         { "no-delay",    no_argument,       NULL, GETOPT_VAL_NODELAY     },
+        { "udp-gso",     no_argument,       NULL, 'G'                    },
         { "acl",         required_argument, NULL, GETOPT_VAL_ACL         },
         { "mtu",         required_argument, NULL, GETOPT_VAL_MTU         },
         { "mptcp",       no_argument,       NULL, GETOPT_VAL_MPTCP       },
@@ -1458,10 +1460,10 @@ main(int argc, char **argv)
     USE_TTY();
 
 #ifdef __ANDROID__
-    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:i:c:b:a:n:S:huUvV6A",
+    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:i:c:b:a:n:S:huUvV6AG",
                             long_options, NULL)) != -1) {
 #else
-    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:i:c:b:a:n:huUv6A",
+    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:i:c:b:a:n:huUv6AG",
                             long_options, NULL)) != -1) {
 #endif
         switch (c) {
@@ -1483,6 +1485,9 @@ main(int argc, char **argv)
         case GETOPT_VAL_NODELAY:
             no_delay = 1;
             LOGI("enable TCP no-delay");
+            break;
+        case 'G':
+            udp_gso = 1;
             break;
         case GETOPT_VAL_PLUGIN:
             plugin = optarg;
@@ -1637,6 +1642,9 @@ main(int argc, char **argv)
         }
         if (no_delay == 0) {
             no_delay = conf->no_delay;
+        }
+        if (udp_gso == 0) {
+            udp_gso = conf->udp_gso;
         }
 #ifdef HAVE_SETRLIMIT
         if (nofile == 0) {
@@ -1884,6 +1892,10 @@ main(int argc, char **argv)
 
         ev_io_init(&listen_ctx.io, accept_cb, listenfd, EV_READ);
         ev_io_start(loop, &listen_ctx.io);
+    }
+
+    if (udp_gso) {
+        udp_gso_init(1);
     }
 
     // Setup UDP

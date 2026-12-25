@@ -121,6 +121,7 @@ static int mode      = TCP_ONLY;
 static int ipv6first = 0;
 int fast_open        = 0;
 static int no_delay  = 0;
+static int udp_gso   = 0;
 static int ret_val   = 0;
 
 #ifdef HAVE_SETRLIMIT
@@ -1578,6 +1579,7 @@ main(int argc, char **argv)
         { "fast-open",       no_argument,       NULL, GETOPT_VAL_FAST_OPEN   },
         { "reuse-port",      no_argument,       NULL, GETOPT_VAL_REUSE_PORT  },
         { "no-delay",        no_argument,       NULL, GETOPT_VAL_NODELAY     },
+        { "udp-gso",         no_argument,       NULL, 'G'                    },
         { "acl",             required_argument, NULL, GETOPT_VAL_ACL         },
         { "manager-address", required_argument, NULL,
           GETOPT_VAL_MANAGER_ADDRESS },
@@ -1597,7 +1599,7 @@ main(int argc, char **argv)
 
     USE_TTY();
 
-    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:b:c:i:d:a:n:huUv6A",
+    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:b:c:i:d:a:n:huUv6AG",
                             long_options, NULL)) != -1) {
         switch (c) {
         case GETOPT_VAL_FAST_OPEN:
@@ -1606,6 +1608,9 @@ main(int argc, char **argv)
         case GETOPT_VAL_NODELAY:
             no_delay = 1;
             LOGI("enable TCP no-delay");
+            break;
+        case 'G':
+            udp_gso = 1;
             break;
         case GETOPT_VAL_ACL:
             LOGI("initializing acl...");
@@ -1757,6 +1762,9 @@ main(int argc, char **argv)
         if (no_delay == 0) {
             no_delay = conf->no_delay;
         }
+        if (udp_gso == 0) {
+            udp_gso = conf->udp_gso;
+        }
         if (reuse_port == 0) {
             reuse_port = conf->reuse_port;
         }
@@ -1868,6 +1876,10 @@ main(int argc, char **argv)
 
     if (plugin != NULL) {
         LOGI("plugin \"%s\" enabled", plugin);
+    }
+
+    if (udp_gso) {
+        udp_gso_init(1);
     }
 
     if (mode != TCP_ONLY) {

@@ -83,6 +83,7 @@ typedef struct {
     int ipv6_first;
     int no_delay;
     int tcp_tproxy;
+    int udp_gso;
     char *workdir;
     char *acl;
     char *manager_address;

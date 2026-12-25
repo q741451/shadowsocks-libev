@@ -97,6 +97,234 @@
  */
 #define MAX_UDP_BATCH 32
 
+#if defined(__linux__)
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+#define UDP_GSO_MAX_SEGS  64
+#define UDP_GSO_MAX_BYTES (65535 - 64)
+#define UDP_GRO_BUF_SIZE  65536
+#endif
+
+static int udp_gso_enabled   = 0;
+static char *server_send_buf = NULL;
+static char *remote_send_buf = NULL;
+
+void
+udp_gso_init(int enable)
+{
+#if defined(__linux__)
+    int fd = -1;
+    int zero = 0;
+    int on = 1;
+    int err = 0;
+
+    udp_gso_enabled = 0;
+    if (!enable)
+        return;
+
+    /* Probe both UDP_SEGMENT and UDP_GRO and fail loudly rather than falling
+     * back: kernels < 4.18 silently ignore UDP_SEGMENT cmsg and glue packets
+     * together, and 4.18-4.20 lack UDP_GRO.
+     */
+    fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        err = errno;
+    } else {
+        if (setsockopt(fd, IPPROTO_UDP, UDP_SEGMENT, &zero, sizeof(zero)) != 0 ||
+            setsockopt(fd, IPPROTO_UDP, UDP_GRO, &on, sizeof(on)) != 0)
+            err = errno;
+        close(fd);
+    }
+
+    if (err != 0) {
+        LOGE("-G/--udp-gso needs Linux 5.0+ (UDP_SEGMENT and UDP_GRO): %s",
+             strerror(err));
+        FATAL("UDP GSO/GRO not supported by this kernel");
+    }
+
+    if (server_send_buf == NULL)
+        server_send_buf = ss_malloc(UDP_GSO_MAX_BYTES);
+    if (remote_send_buf == NULL)
+        remote_send_buf = ss_malloc(UDP_GSO_MAX_BYTES);
+    udp_gso_enabled = 1;
+    LOGI("enable UDP GSO/GRO");
+#else
+    udp_gso_enabled = 0;
+    if (enable)
+        FATAL("-G/--udp-gso is only supported on Linux");
+#endif
+}
+
+static void
+udp_gso_enable_gro(int fd)
+{
+#if defined(__linux__)
+    int on = 1;
+    if (!udp_gso_enabled || fd < 0)
+        return;
+    if (setsockopt(fd, IPPROTO_UDP, UDP_GRO, &on, sizeof(on)) != 0) {
+        LOGE("setsockopt UDP_GRO failed: %s. Remove -G and restart",
+             strerror(errno));
+        FATAL("UDP_GRO setup failed");
+    }
+#else
+    (void)fd;
+#endif
+}
+
+typedef struct {
+    int                     fd;
+    struct sockaddr_storage dst;
+    socklen_t               dst_len;
+    size_t                  seg;
+    size_t                  bytes;
+    unsigned int            nseg;
+    char                   *buf;
+} udp_send_batch_t;
+
+static void
+udp_send_batch_init(udp_send_batch_t *sb, char *buf)
+{
+    sb->fd      = -1;
+    sb->dst_len = 0;
+    sb->seg     = 0;
+    sb->bytes   = 0;
+    sb->nseg    = 0;
+    sb->buf     = buf;
+}
+
+#if defined(__linux__)
+static int
+udp_send_batch_can_append(const udp_send_batch_t *sb, int fd,
+                          const struct sockaddr *dst, socklen_t dst_len,
+                          size_t pkt_len)
+{
+    socklen_t len_p = dst ? dst_len : 0;
+
+    if (fd != sb->fd || len_p != sb->dst_len)
+        return 0;
+    if (len_p > 0 && memcmp(dst, &sb->dst, len_p) != 0)
+        return 0;
+    if (sb->nseg >= UDP_GSO_MAX_SEGS)
+        return 0;
+    /* Larger than segment size or previous segment was already a short tail */
+    if (pkt_len > sb->seg || (sb->bytes % sb->seg) != 0)
+        return 0;
+    if (sb->bytes + pkt_len > UDP_GSO_MAX_BYTES)
+        return 0;
+    return 1;
+}
+
+static void
+udp_send_batch_send_each(const udp_send_batch_t *sb)
+{
+    size_t off = 0;
+    while (off < sb->bytes) {
+        size_t len = sb->bytes - off;
+        if (len > sb->seg)
+            len = sb->seg;
+        sendto(sb->fd, sb->buf + off, len, 0,
+               sb->dst_len ? (const struct sockaddr *)&sb->dst : NULL,
+               sb->dst_len);
+        off += len;
+    }
+}
+#endif
+
+static void
+udp_send_batch_flush(udp_send_batch_t *sb)
+{
+#if defined(__linux__)
+    if (sb->nseg == 0)
+        return;
+
+    if (sb->nseg == 1) {
+        sendto(sb->fd, sb->buf, sb->bytes, 0,
+               sb->dst_len ? (const struct sockaddr *)&sb->dst : NULL,
+               sb->dst_len);
+    } else {
+        char ctl[CMSG_SPACE(sizeof(uint16_t))];
+        struct iovec iov;
+        struct msghdr msg;
+        struct cmsghdr *cmsg;
+        uint16_t gso_size = (uint16_t)sb->seg;
+
+        iov.iov_base = sb->buf;
+        iov.iov_len  = sb->bytes;
+        memset(&msg, 0, sizeof(msg));
+        memset(ctl, 0, sizeof(ctl));
+        msg.msg_name       = sb->dst_len ? (void *)&sb->dst : NULL;
+        msg.msg_namelen    = sb->dst_len;
+        msg.msg_iov        = &iov;
+        msg.msg_iovlen     = 1;
+        msg.msg_control    = ctl;
+        msg.msg_controllen = sizeof(ctl);
+
+        cmsg             = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = IPPROTO_UDP;
+        cmsg->cmsg_type  = UDP_SEGMENT;
+        cmsg->cmsg_len   = CMSG_LEN(sizeof(uint16_t));
+        memcpy(CMSG_DATA(cmsg), &gso_size, sizeof(gso_size));
+
+        if (sendmsg(sb->fd, &msg, 0) < 0) {
+            /* EIO means the egress NIC lacks checksum offload; fail loudly.
+             * EAGAIN means the send buffer is full (drop). Other errors such
+             * as EINVAL (segment > MTU) fall back to per-packet sendto.
+             */
+            if (errno == EIO) {
+                LOGE("UDP GSO send rejected by kernel with EIO (egress NIC has no checksum offload?). Remove -G and restart");
+                FATAL("UDP GSO unsupported on egress NIC");
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                udp_send_batch_send_each(sb);
+        }
+    }
+
+    sb->nseg  = 0;
+    sb->bytes = 0;
+    sb->fd    = -1;
+#else
+    (void)sb;
+#endif
+}
+
+static ssize_t
+udp_send_batch_add(udp_send_batch_t *sb, int fd,
+                   const struct sockaddr *dst, socklen_t dst_len,
+                   const void *data, size_t len)
+{
+#if defined(__linux__)
+    if (!udp_gso_enabled || len == 0 || len > UDP_GSO_MAX_BYTES ||
+        (dst && dst_len > sizeof(sb->dst))) {
+        udp_send_batch_flush(sb);
+        return sendto(fd, data, len, 0, dst, dst_len);
+    }
+
+    if (sb->nseg > 0 && !udp_send_batch_can_append(sb, fd, dst, dst_len, len))
+        udp_send_batch_flush(sb);
+
+    if (sb->nseg == 0) {
+        sb->fd      = fd;
+        sb->dst_len = dst ? dst_len : 0;
+        if (sb->dst_len > 0)
+            memcpy(&sb->dst, dst, sb->dst_len);
+        sb->seg = len;
+    }
+
+    memcpy(sb->buf + sb->bytes, data, len);
+    sb->bytes += len;
+    sb->nseg++;
+    return (ssize_t)len;
+#else
+    (void)sb;
+    return sendto(fd, data, len, 0, dst, dst_len);
+#endif
+}
+
 #ifdef MODULE_REDIR
 /* Replies to the same destination before the reply socket is kept around */
 #define TPROXY_CACHE_HITS 4
@@ -118,9 +346,13 @@ typedef struct {
     struct mmsghdr          msgs[MAX_UDP_BATCH];
     struct iovec            iov[MAX_UDP_BATCH];
     struct sockaddr_storage addrs[MAX_UDP_BATCH];
-    char                    ctrl[MAX_UDP_BATCH][64];
+    char                    ctrl[MAX_UDP_BATCH][128];
     char                   *data;      /* MAX_UDP_BATCH * slot_size */
     size_t                  slot_size; /* buf_size when data was allocated */
+    char                   *gro_buf;   /* UDP_GRO_BUF_SIZE, allocated on demand */
+    size_t                  gro_total; /* bytes received in GRO mode */
+    size_t                  gro_seg;   /* segment size in GRO mode */
+    int                     gro_mode;  /* 1 if current batch came from GRO recvmsg */
 } udp_batch_t;
 #elif !defined(__MINGW32__)
 typedef struct {
@@ -152,8 +384,8 @@ static buffer_t remote_pkt_buf = { 0, 0, 0, NULL };
 
 static void server_recv_cb(EV_P_ ev_io *w, int revents);
 static void remote_recv_cb(EV_P_ ev_io *w, int revents);
-static int server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx);
-static int remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx);
+static int server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb);
+static int remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb);
 static void remote_timeout_cb(EV_P_ ev_timer *watcher, int revents);
 
 static char *hash_key(const int af, const struct sockaddr_storage *addr);
@@ -352,6 +584,63 @@ udp_batch_recv(int fd, udp_batch_t *b)
 #if defined(__linux__)
     int i;
     const size_t slots = MAX_UDP_BATCH;
+
+    if (udp_gso_enabled) {
+        ssize_t r;
+        struct cmsghdr *cmsg;
+        int gso_size = 0;
+
+        if (b->gro_buf == NULL)
+            b->gro_buf = ss_malloc(UDP_GRO_BUF_SIZE);
+
+        b->iov[0].iov_base = b->gro_buf;
+        b->iov[0].iov_len  = UDP_GRO_BUF_SIZE;
+        memset(&b->msgs[0], 0, sizeof(b->msgs[0]));
+        b->msgs[0].msg_hdr.msg_iov        = &b->iov[0];
+        b->msgs[0].msg_hdr.msg_iovlen     = 1;
+        b->msgs[0].msg_hdr.msg_name       = &b->addrs[0];
+        b->msgs[0].msg_hdr.msg_namelen    = sizeof(b->addrs[0]);
+        b->msgs[0].msg_hdr.msg_control    = b->ctrl[0];
+        b->msgs[0].msg_hdr.msg_controllen = sizeof(b->ctrl[0]);
+
+        r = recvmsg(fd, &b->msgs[0].msg_hdr, 0);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return 0;
+            return -1;
+        }
+
+        if (b->msgs[0].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+            static int trunc_reported = 0;
+            if (!trunc_reported) {
+                LOGE("[udp] GRO recv %s (%zd bytes), batch dropped",
+                     (b->msgs[0].msg_hdr.msg_flags & MSG_TRUNC)
+                         ? "data truncated" : "control data truncated",
+                     r);
+                trunc_reported = 1;
+            }
+            return 0;
+        }
+
+        for (cmsg = CMSG_FIRSTHDR(&b->msgs[0].msg_hdr); cmsg != NULL;
+             cmsg = CMSG_NXTHDR(&b->msgs[0].msg_hdr, cmsg)) {
+            if (cmsg->cmsg_level == IPPROTO_UDP && cmsg->cmsg_type == UDP_GRO &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(gso_size))) {
+                memcpy(&gso_size, CMSG_DATA(cmsg), sizeof(gso_size));
+                break;
+            }
+        }
+
+        b->gro_mode  = 1;
+        b->gro_total = (size_t)r;
+        if (gso_size > 0 && (size_t)gso_size < b->gro_total) {
+            b->gro_seg = (size_t)gso_size;
+            return (int)((b->gro_total + b->gro_seg - 1) / b->gro_seg);
+        }
+        b->gro_seg = b->gro_total;
+        return 1;
+    }
+    b->gro_mode = 0;
 #else
     const size_t slots = 1;
 #endif
@@ -420,6 +709,37 @@ udp_batch_recv(int fd, udp_batch_t *b)
         return -1;
     }
     return n;
+}
+
+static void
+udp_batch_get(udp_batch_t *b, int idx, const char **data, size_t *len,
+              struct sockaddr_storage **addr,
+#if !defined(__MINGW32__)
+              struct msghdr **hdr
+#else
+              void **hdr
+#endif
+              )
+{
+#if defined(__linux__)
+    if (b->gro_mode) {
+        size_t off = (size_t)idx * b->gro_seg;
+        size_t rem = (off < b->gro_total) ? (b->gro_total - off) : 0;
+        *data = b->gro_buf + off;
+        *len  = (rem < b->gro_seg) ? rem : b->gro_seg;
+        *addr = &b->addrs[0];
+        *hdr  = &b->msgs[0].msg_hdr;
+        return;
+    }
+#endif
+    *data = b->data + (size_t)idx * b->slot_size;
+    *len  = b->msgs[idx].msg_len;
+    *addr = &b->addrs[idx];
+#if !defined(__MINGW32__)
+    *hdr  = &b->msgs[idx].msg_hdr;
+#else
+    *hdr  = NULL;
+#endif
 }
 
 static char *
@@ -776,6 +1096,7 @@ new_remote(int fd, server_ctx_t *server_ctx)
     remote_ctx_t *ctx = ss_malloc(sizeof(remote_ctx_t));
     memset(ctx, 0, sizeof(remote_ctx_t));
 
+    udp_gso_enable_gro(fd);
     ctx->fd         = fd;
     ctx->server_ctx = server_ctx;
     ctx->af         = AF_UNSPEC;
@@ -1020,7 +1341,7 @@ resolv_cb(struct sockaddr *addr, void *data)
  * so it must return -1 or the caller would loop over freed memory.
  */
 static int
-remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
+remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb)
 {
     remote_ctx_t *remote_ctx = (remote_ctx_t *)w;
     server_ctx_t *server_ctx = remote_ctx->server_ctx;
@@ -1028,6 +1349,7 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
     // server has been closed
     if (server_ctx == NULL) {
         LOGE("[udp] invalid server");
+        udp_send_batch_flush(sb);
         close_and_free_remote(EV_A_ remote_ctx);
         return -1;      /* w has been freed, must stop */
     }
@@ -1036,18 +1358,30 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
         LOGI("[udp] remote receive a packet");
     }
 
+    const char *pkt_data;
+    size_t pkt_len;
+    struct sockaddr_storage *pkt_addr;
+#if !defined(__MINGW32__)
+    struct msghdr *pkt_hdr;
+#else
+    void *pkt_hdr;
+#endif
+    udp_batch_get(b, idx, &pkt_data, &pkt_len, &pkt_addr, &pkt_hdr);
+    (void)pkt_hdr;
+
     struct sockaddr_storage src_addr;
     socklen_t src_addr_len = sizeof(struct sockaddr_storage);
     memset(&src_addr, 0, src_addr_len);
 
     buffer_t *buf = &remote_pkt_buf;
-    brealloc(buf, b->msgs[idx].msg_len, buf_size);
+    brealloc(buf, pkt_len, buf_size);
     buf->idx = 0;
 
     /* Already received by udp_batch_recv(), just take it out of the slot */
-    buf->len = b->msgs[idx].msg_len;
-    memcpy(buf->data, b->data + (size_t)idx * b->slot_size, buf->len);
-    memcpy(&src_addr, &b->addrs[idx], sizeof(src_addr));
+    buf->len = pkt_len;
+    if (pkt_len > 0)
+        memcpy(buf->data, pkt_data, pkt_len);
+    memcpy(&src_addr, pkt_addr, sizeof(src_addr));
 
     if (buf->len > packet_size) {
         if (verbose) {
@@ -1146,6 +1480,8 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
          * address and has to go.
          */
         if (remote_ctx->tp_fd >= 0) {
+            if (sb->fd == remote_ctx->tp_fd)
+                udp_send_batch_flush(sb);
             close(remote_ctx->tp_fd);
             remote_ctx->tp_fd = -1;
         }
@@ -1171,12 +1507,23 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
         }
     }
 
-    int s = sendto(src_fd, buf->data, buf->len, 0,
+    ssize_t s;
+    if (keep) {
+        s = udp_send_batch_add(sb, src_fd,
+                               (struct sockaddr *)&remote_ctx->src_addr,
+                               remote_src_addr_len, buf->data, buf->len);
+    } else {
+        udp_send_batch_flush(sb);
+        s = sendto(src_fd, buf->data, buf->len, 0,
                    (struct sockaddr *)&remote_ctx->src_addr, remote_src_addr_len);
+    }
     if (s == -1 && !(errno == EAGAIN || errno == EWOULDBLOCK)) {
         ERROR("[udp] remote_recv_sendto");
-        if (keep)
+        if (keep) {
+            if (sb->fd == src_fd)
+                udp_send_batch_flush(sb);
             remote_ctx->tp_fd = -1;
+        }
         close(src_fd);
         goto CLEAN_UP;
     }
@@ -1185,7 +1532,15 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
 
 #elif defined(TUNNEL_PKTINFO)
 
-    ssize_t s = tunnel_reply(server_ctx->fd, buf, remote_ctx, remote_src_addr_len);
+    ssize_t s;
+    if (remote_ctx->has_local) {
+        udp_send_batch_flush(sb);
+        s = tunnel_reply(server_ctx->fd, buf, remote_ctx, remote_src_addr_len);
+    } else {
+        s = udp_send_batch_add(sb, server_ctx->fd,
+                               (struct sockaddr *)&remote_ctx->src_addr,
+                               remote_src_addr_len, buf->data, buf->len);
+    }
     if (s == -1 && !(errno == EAGAIN || errno == EWOULDBLOCK)) {
         ERROR("[udp] remote_recv_sendto");
         goto CLEAN_UP;
@@ -1193,8 +1548,9 @@ remote_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
 
 #else
 
-    int s = sendto(server_ctx->fd, buf->data, buf->len, 0,
-                   (struct sockaddr *)&remote_ctx->src_addr, remote_src_addr_len);
+    ssize_t s = udp_send_batch_add(sb, server_ctx->fd,
+                                   (struct sockaddr *)&remote_ctx->src_addr,
+                                   remote_src_addr_len, buf->data, buf->len);
     if (s == -1 && !(errno == EAGAIN || errno == EWOULDBLOCK)) {
         ERROR("[udp] remote_recv_sendto");
         goto CLEAN_UP;
@@ -1215,18 +1571,26 @@ static void
 remote_recv_cb(EV_P_ ev_io *w, int revents)
 {
     remote_ctx_t *remote_ctx = (remote_ctx_t *)w;
-    int n, i;
+    udp_send_batch_t sb;
+    int n, i, handled = 0;
 
-    n = udp_batch_recv(remote_ctx->fd, &remote_batch);
-    if (n <= 0) {
-        if (n < 0)
-            ERROR("[udp] remote_recvmmsg");
-        return;
-    }
-
-    for (i = 0; i < n; i++)
-        if (remote_recv_one(EV_A_ w, &remote_batch, i) != 0)
+    udp_send_batch_init(&sb, remote_send_buf);
+    do {
+        n = udp_batch_recv(remote_ctx->fd, &remote_batch);
+        if (n <= 0) {
+            if (n < 0)
+                ERROR("[udp] remote_recvmmsg");
             break;
+        }
+        for (i = 0; i < n; i++) {
+            if (remote_recv_one(EV_A_ w, &remote_batch, i, &sb) != 0) {
+                udp_send_batch_flush(&sb);
+                return;
+            }
+            handled++;
+        }
+    } while (udp_gso_enabled && handled < MAX_UDP_BATCH);
+    udp_send_batch_flush(&sb);
 }
 
 /*
@@ -1235,22 +1599,33 @@ remote_recv_cb(EV_P_ ev_io *w, int revents)
  * the caller's loop is safe.
  */
 static int
-server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
+server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb)
 {
     server_ctx_t *server_ctx = (server_ctx_t *)w;
+    const char *pkt_data;
+    size_t pkt_len;
+    struct sockaddr_storage *pkt_addr;
+#if !defined(__MINGW32__)
+    struct msghdr *pkt_hdr;
+#else
+    void *pkt_hdr;
+#endif
+    udp_batch_get(b, idx, &pkt_data, &pkt_len, &pkt_addr, &pkt_hdr);
+
     struct sockaddr_storage src_addr;
     memset(&src_addr, 0, sizeof(struct sockaddr_storage));
 
     buffer_t *buf = &server_pkt_buf;
-    brealloc(buf, b->msgs[idx].msg_len, buf_size);
+    brealloc(buf, pkt_len, buf_size);
     buf->idx = 0;
 
     unsigned int offset = 0;
 
     /* Already received by udp_batch_recv(), just take it out of the slot */
-    buf->len = b->msgs[idx].msg_len;
-    memcpy(buf->data, b->data + (size_t)idx * b->slot_size, buf->len);
-    memcpy(&src_addr, &b->addrs[idx], sizeof(src_addr));
+    buf->len = pkt_len;
+    if (pkt_len > 0)
+        memcpy(buf->data, pkt_data, pkt_len);
+    memcpy(&src_addr, pkt_addr, sizeof(src_addr));
 
     if (buf->len > packet_size) {
         if (verbose) {
@@ -1264,9 +1639,9 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
     memset(&dst_addr, 0, sizeof(struct sockaddr_storage));
 
     /* The original destination arrives as a control message, filled in per
-     * slot by recvmmsg
+     * slot by recvmmsg (or shared across GRO segments from the same flow)
      */
-    if (get_dstaddr(&b->msgs[idx].msg_hdr, &dst_addr)) {
+    if (get_dstaddr(pkt_hdr, &dst_addr)) {
         LOGE("[udp] unable to get dest addr");
         goto CLEAN_UP;
     }
@@ -1487,6 +1862,9 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
     const int remote_addr_len          = server_ctx->remote_addr_len;
 
     if (remote_ctx == NULL) {
+        /* Flush before cache_insert() may evict and close the fd queued in sb */
+        udp_send_batch_flush(sb);
+
         // Bind to any port
         int remotefd = create_remote_socket(remote_addr->sa_family == AF_INET6);
         if (remotefd < 0) {
@@ -1529,7 +1907,7 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
     }
 
 #ifdef TUNNEL_PKTINFO
-    remote_ctx->has_local = tunnel_local_addr(&b->msgs[idx].msg_hdr, &src_addr,
+    remote_ctx->has_local = tunnel_local_addr(pkt_hdr, &src_addr,
                                               &remote_ctx->local);
 #endif
 
@@ -1551,7 +1929,8 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
         }
     }
 
-    int s = sendto(remote_ctx->fd, buf->data, buf->len, 0, remote_addr, remote_addr_len);
+    ssize_t s = udp_send_batch_add(sb, remote_ctx->fd, remote_addr, remote_addr_len,
+                                   buf->data, buf->len);
 
     if (s == -1) {
         ERROR("[udp] server_recv_sendto");
@@ -1606,9 +1985,18 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx)
 
     if (remote_ctx != NULL && !need_query) {
         size_t addr_len = get_sockaddr_len((struct sockaddr *)&dst_addr);
-        int s           = sendto(remote_ctx->fd, buf->data + addr_header_len,
-                                 buf->len - addr_header_len, 0,
-                                 (struct sockaddr *)&dst_addr, addr_len);
+        ssize_t s;
+        if (cache_hit) {
+            s = udp_send_batch_add(sb, remote_ctx->fd,
+                                   (struct sockaddr *)&dst_addr, addr_len,
+                                   buf->data + addr_header_len,
+                                   buf->len - addr_header_len);
+        } else {
+            udp_send_batch_flush(sb);
+            s = sendto(remote_ctx->fd, buf->data + addr_header_len,
+                       buf->len - addr_header_len, 0,
+                       (struct sockaddr *)&dst_addr, addr_len);
+        }
 
         if (s == -1) {
             ERROR("[udp] sendto_remote");
@@ -1650,18 +2038,26 @@ static void
 server_recv_cb(EV_P_ ev_io *w, int revents)
 {
     server_ctx_t *server_ctx = (server_ctx_t *)w;
-    int n, i;
+    udp_send_batch_t sb;
+    int n, i, handled = 0;
 
-    n = udp_batch_recv(server_ctx->fd, &server_batch);
-    if (n <= 0) {
-        if (n < 0)
-            ERROR("[udp] server_recvmmsg");
-        return;
-    }
-
-    for (i = 0; i < n; i++)
-        if (server_recv_one(EV_A_ w, &server_batch, i) != 0)
+    udp_send_batch_init(&sb, server_send_buf);
+    do {
+        n = udp_batch_recv(server_ctx->fd, &server_batch);
+        if (n <= 0) {
+            if (n < 0)
+                ERROR("[udp] server_recvmmsg");
             break;
+        }
+        for (i = 0; i < n; i++) {
+            if (server_recv_one(EV_A_ w, &server_batch, i, &sb) != 0) {
+                udp_send_batch_flush(&sb);
+                return;
+            }
+            handled++;
+        }
+    } while (udp_gso_enabled && handled < MAX_UDP_BATCH);
+    udp_send_batch_flush(&sb);
 }
 
 void
@@ -1699,6 +2095,7 @@ start_server_ctx(struct ev_loop *loop, int serverfd,
     }
 
     setnonblocking(serverfd);
+    udp_gso_enable_gro(serverfd);
 
     cache_create(&conn_cache, MAX_UDP_CONN_NUM, free_cb);
 
@@ -1804,6 +2201,16 @@ free_udprelay()
         ss_free(server_ctx);
         server_ctx_list[server_num] = NULL;
     }
+#if defined(__linux__)
+    ss_free(server_batch.gro_buf);
+    server_batch.gro_buf = NULL;
+    ss_free(remote_batch.gro_buf);
+    remote_batch.gro_buf = NULL;
+    ss_free(server_send_buf);
+    server_send_buf = NULL;
+    ss_free(remote_send_buf);
+    remote_send_buf = NULL;
+#endif
     bfree(&server_pkt_buf);
     bfree(&remote_pkt_buf);
 }

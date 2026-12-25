@@ -99,6 +99,7 @@ static int nofile = 0;
 #endif
 int fast_open       = 0;
 static int no_delay = 0;
+static int udp_gso  = 0;
 static int ret_val  = 0;
 
 static struct ev_signal sigint_watcher;
@@ -947,6 +948,7 @@ main(int argc, char **argv)
         { "plugin-opts", required_argument, NULL, GETOPT_VAL_PLUGIN_OPTS },
         { "reuse-port",  no_argument,       NULL, GETOPT_VAL_REUSE_PORT  },
         { "no-delay",    no_argument,       NULL, GETOPT_VAL_NODELAY     },
+        { "udp-gso",     no_argument,       NULL, 'G'                    },
         { "password",    required_argument, NULL, GETOPT_VAL_PASSWORD    },
         { "key",         required_argument, NULL, GETOPT_VAL_KEY         },
         { "help",        no_argument,       NULL, GETOPT_VAL_HELP        },
@@ -957,7 +959,7 @@ main(int argc, char **argv)
 
     USE_TTY();
 
-    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:c:b:a:n:huUTv6A",
+    while ((c = getopt_long(argc, argv, "f:s:p:l:k:t:m:c:b:a:n:huUTv6AG",
                             long_options, NULL)) != -1) {
         switch (c) {
         case GETOPT_VAL_FAST_OPEN:
@@ -974,6 +976,9 @@ main(int argc, char **argv)
         case GETOPT_VAL_NODELAY:
             no_delay = 1;
             LOGI("enable TCP no-delay");
+            break;
+        case 'G':
+            udp_gso = 1;
             break;
         case GETOPT_VAL_PLUGIN:
             plugin = optarg;
@@ -1118,6 +1123,9 @@ main(int argc, char **argv)
         }
         if (no_delay == 0) {
             no_delay = conf->no_delay;
+        }
+        if (udp_gso == 0) {
+            udp_gso = conf->udp_gso;
         }
         if (reuse_port == 0) {
             reuse_port = conf->reuse_port;
@@ -1321,6 +1329,10 @@ main(int argc, char **argv)
                     LOGI("dual stack: listening on both wildcards");
                 }
             }
+        }
+
+        if (udp_gso) {
+            udp_gso_init(1);
         }
 
         // Setup UDP
