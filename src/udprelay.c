@@ -234,9 +234,11 @@ udp_send_batch_send_each(const udp_send_batch_t *sb)
         size_t len = sb->bytes - off;
         if (len > sb->seg)
             len = sb->seg;
-        sendto(sb->fd, sb->buf + off, len, 0,
-               sb->dst_len ? (const struct sockaddr *)&sb->dst : NULL,
-               sb->dst_len);
+        if (sendto(sb->fd, sb->buf + off, len, 0,
+                   sb->dst_len ? (const struct sockaddr *)&sb->dst : NULL,
+                   sb->dst_len) == -1 &&
+            errno != EAGAIN && errno != EWOULDBLOCK)
+            ERROR("[udp] udp_send_batch_sendto");
         off += len;
     }
 }
@@ -250,9 +252,11 @@ udp_send_batch_flush(udp_send_batch_t *sb)
         return;
 
     if (sb->nseg == 1) {
-        sendto(sb->fd, sb->buf, sb->bytes, 0,
-               sb->dst_len ? (const struct sockaddr *)&sb->dst : NULL,
-               sb->dst_len);
+        if (sendto(sb->fd, sb->buf, sb->bytes, 0,
+                   sb->dst_len ? (const struct sockaddr *)&sb->dst : NULL,
+                   sb->dst_len) == -1 &&
+            errno != EAGAIN && errno != EWOULDBLOCK)
+            ERROR("[udp] udp_send_batch_sendto");
     } else {
         char ctl[CMSG_SPACE(sizeof(uint16_t))];
         struct iovec iov;
@@ -833,6 +837,9 @@ static int
 parse_udprelay_header(const char *buf, const size_t buf_len,
                       char *host, char *port, struct sockaddr_storage *storage)
 {
+    if (buf_len < 4) {
+        return 0;
+    }
     const uint8_t atyp = *(uint8_t *)buf;
     int offset         = 1;
 
@@ -1704,6 +1711,9 @@ server_recv_one(EV_P_ ev_io *w, udp_batch_t *b, int idx, udp_send_batch_t *sb)
 
 #ifdef MODULE_LOCAL
 #if !defined(MODULE_TUNNEL) && !defined(MODULE_REDIR)
+    if (buf->len < 3) {
+        goto CLEAN_UP;
+    }
 #ifdef __ANDROID__
     tx += buf->len;
 #endif
@@ -2245,7 +2255,9 @@ free_udprelay()
     server_send_buf = NULL;
     ss_free(remote_send_buf);
     remote_send_buf = NULL;
+    active_sb       = NULL;
 #endif
+    udp_gso_enabled = 0;
     bfree(&server_pkt_buf);
     bfree(&remote_pkt_buf);
 }

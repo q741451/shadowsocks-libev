@@ -1878,11 +1878,10 @@ main(int argc, char **argv)
         LOGI("plugin \"%s\" enabled", plugin);
     }
 
-    if (udp_gso) {
-        udp_gso_init(1);
-    }
-
     if (mode != TCP_ONLY) {
+        if (udp_gso) {
+            udp_gso_init(1);
+        }
         LOGI("UDP relay enabled");
     }
 

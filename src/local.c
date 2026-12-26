@@ -1894,12 +1894,11 @@ main(int argc, char **argv)
         ev_io_start(loop, &listen_ctx.io);
     }
 
-    if (udp_gso) {
-        udp_gso_init(1);
-    }
-
     // Setup UDP
     if (mode != TCP_ONLY) {
+        if (udp_gso) {
+            udp_gso_init(1);
+        }
         LOGI("udprelay enabled");
         char *host                       = remote_addr[0].host;
         char *port                       = remote_addr[0].port == NULL ? remote_port : remote_addr[0].port;

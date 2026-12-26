@@ -1355,12 +1355,11 @@ main(int argc, char **argv)
         }
     }
 
-    if (udp_gso) {
-        udp_gso_init(1);
-    }
-
     // Setup UDP
     if (mode != TCP_ONLY) {
+        if (udp_gso) {
+            udp_gso_init(1);
+        }
         LOGI("UDP relay enabled");
         char *host                       = remote_addr[0].host;
         char *port                       = remote_addr[0].port == NULL ? remote_port : remote_addr[0].port;
